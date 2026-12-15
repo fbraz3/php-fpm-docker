@@ -14,7 +14,104 @@ env:
   CACHE_VERSION: cache-v2
 
 jobs:
-  build_images:
+  build:
+    name: build (${{ matrix.php_version }}, ${{ matrix.target.arch }})
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php_version: ['8.4', '8.3', '8.2', '8.1', '8.0', '7.4', '7.3', '7.2', '7.1', '7.0', '5.6']
+        target:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build PHP Phalcon Image
+        uses: docker/build-push-action@v6
+        with:
+          platforms: ${{ matrix.target.platform }}
+          context: .
+          file: flavors/vanilla/Dockerfile
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
+          load: true
+          cache-from: type=gha,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-${{ matrix.target.arch }}
+          cache-to: type=gha,mode=min,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-${{ matrix.target.arch }}
+          build-args: |
+            PHP_VERSION=${{ matrix.php_version }}
+            BUILD_FLAVOR=-phalcon
+          tags: |
+            fbraz3/php-fpm:${{ matrix.php_version }}-phalcon-${{ matrix.target.arch }}
+
+      - name: Test image
+        run: |
+          docker run --platform=${{ matrix.target.platform }} --name test -p 1780:1780 -it --rm -d fbraz3/php-fpm:${{ matrix.php_version }}-phalcon-${{ matrix.target.arch }}
+          sleep 60
+          echo "-----------"
+          docker logs test
+          docker exec -i test ps faux
+          echo "-----------"
+          docker exec -i test php -m |grep -q phalcon || exit 1
+          docker exec -i test ps faux |grep -q cron || exit 1
+          docker exec -i test ps faux |grep -q monit || exit 1
+          docker exec -i test ps faux |grep -q "php-fpm" || exit 1
+          nc -v 127.0.0.1 1780 || exit 1
+          docker exec -i test monit summary || exit 1
+          docker exec -i test crontab -l || exit 1
+          docker stop test
+        env:
+          PHP_VERSION: ${{ matrix.php_version }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push PHP Phalcon Image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          platforms: ${{ matrix.target.platform }}
+          context: .
+          file: flavors/vanilla/Dockerfile
+          pull: false
+          no-cache: false
+          cache-from: type=gha,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-${{ matrix.target.arch }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            PHP_VERSION=${{ matrix.php_version }}
+            BUILD_FLAVOR=-phalcon
+          tags: |
+            fbraz3/php-fpm
+
+      - name: Export digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          echo -n "${{ steps.push.outputs.digest }}" > "${{ runner.temp }}/digests/${{ matrix.php_version }}-${{ matrix.target.arch }}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.php_version }}-${{ matrix.target.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.php_version }}-${{ matrix.target.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: merge (${{ matrix.php_version }}, ${{ matrix.is_latest }})
+    needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -44,113 +141,34 @@ jobs:
             is_latest: false
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-${{ matrix.php_version }}-*
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # BUILD AMD64 IMAGE
-      - name: Build PHP Phalcon Image - amd64
-        uses: docker/build-push-action@v6
-        with:
-          platforms: linux/amd64
-          context: .
-          file: flavors/vanilla/Dockerfile
-          pull: true
-          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
-          load: true
-          cache-from: type=gha,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-amd64
-          cache-to: type=gha,mode=min,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-amd64
-          build-args: |
-            PHP_VERSION=${{ matrix.php_version }}
-            BUILD_FLAVOR=-phalcon
-          tags: |
-            fbraz3/php-fpm:${{ matrix.php_version }}-phalcon-amd64
-
-      - name: Test images - amd64
-        run: |
-          docker run --platform=linux/amd64 --name test -p 1780:1780 -it --rm -d fbraz3/php-fpm:${{ matrix.php_version }}-phalcon-amd64
-          sleep 60
-          echo "-----------"
-          docker logs test
-          docker exec -i test ps faux
-          echo "-----------"
-          docker exec -i test php -m |grep -q phalcon || exit 1
-          docker exec -i test ps faux |grep -q cron || exit 1
-          docker exec -i test ps faux |grep -q monit || exit 1
-          docker exec -i test ps faux |grep -q "php-fpm" || exit 1
-          nc -v 127.0.0.1 1780 || exit 1
-          docker exec -i test monit summary || exit 1
-          docker exec -i test crontab -l || exit 1
-          docker stop test
-        env:
-          PHP_VERSION: ${{ matrix.php_version }}
-
-      # BUILD ARM64 IMAGE
-      - name: Build PHP Phalcon Image - arm64
-        uses: docker/build-push-action@v6
-        with:
-          platforms: linux/arm64
-          context: .
-          file: flavors/vanilla/Dockerfile
-          pull: true
-          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
-          load: true
-          cache-from: type=gha,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-arm64
-          cache-to: type=gha,mode=min,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-arm64
-          build-args: |
-            PHP_VERSION=${{ matrix.php_version }}
-            BUILD_FLAVOR=-phalcon
-          tags: |
-            fbraz3/php-fpm:${{ matrix.php_version }}-phalcon-arm64
-
-      - name: Test images - arm64
-        run: |
-          docker run --platform=linux/arm64 --name test -p 1780:1780 -it --rm -d fbraz3/php-fpm:${{ matrix.php_version }}-phalcon-arm64
-          sleep 60
-          echo "-----------"
-          docker logs test
-          docker exec -i test ps faux
-          echo "-----------"
-          docker exec -i test php -m |grep -q phalcon || exit 1
-          docker exec -i test ps faux |grep -q cron || exit 1
-          docker exec -i test ps faux |grep -q monit || exit 1
-          docker exec -i test ps faux |grep -q "php-fpm" || exit 1
-          nc -v 127.0.0.1 1780 || exit 1
-          docker exec -i test monit summary || exit 1
-          docker exec -i test crontab -l || exit 1
-          docker stop test
-        env:
-          PHP_VERSION: ${{ matrix.php_version }}
-
-      # BUILD AND PUSH MULTI-ARCH IMAGE
-      # Github Actions cache is used to speed up the build process and ensure that the tests are run on the latest image
       - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and Push PHP Base Images
-        uses: docker/build-push-action@v6
-        with:
-          platforms: linux/amd64,linux/arm64
-          context: .
-          file: flavors/vanilla/Dockerfile
-          pull: true
-          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
-          push: true
-          cache-from: |
-            type=gha,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-amd64
-            type=gha,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-arm64
-          cache-to: type=gha,mode=min,scope=${{ env.CACHE_VERSION }}-${{ github.workflow }}-${{ matrix.php_version }}-multi
-          build-args: |
-            PHP_VERSION=${{ matrix.php_version }}
-            BUILD_FLAVOR=-phalcon
-          tags: |
-            fbraz3/php-fpm:${{ matrix.php_version }}-phalcon
-            ${{ matrix.is_latest && 'fbraz3/php-fpm:latest-phalcon' || '' }}
+      - name: Create and push multi-arch manifest
+        run: |
+          AMD64_DIGEST=$(cat "${{ runner.temp }}/digests/${{ matrix.php_version }}-amd64")
+          ARM64_DIGEST=$(cat "${{ runner.temp }}/digests/${{ matrix.php_version }}-arm64")
+          TAGS=(
+            -t "fbraz3/php-fpm:${{ matrix.php_version }}-phalcon"
+          )
+          if [ "${{ matrix.is_latest }}" = "true" ]; then
+            TAGS+=(
+              -t "fbraz3/php-fpm:latest-phalcon"
+            )
+          fi
+          docker buildx imagetools create "${TAGS[@]}" \
+            "fbraz3/php-fpm@${AMD64_DIGEST}" \
+            "fbraz3/php-fpm@${ARM64_DIGEST}"
